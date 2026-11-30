@@ -36,3 +36,22 @@ docs/
 .vscode/
 client_secret*.json
 storage/
+
+# Local data and artefacts: the Dockerfile copies none of these, but every
+# local build would otherwise send them to the daemon (~19 GB on the dev Mac).
+pgdata/
+backups/
+shorts_cache/
+shorts_eval/
+local_snapshots/
+migration_export/
+nas_data/
+logs/
+graphify-out/
+design/
+.design-diff/
+tools/
+char_dost_story_shorts/
+*.mp4
+*.zip
+*.pt

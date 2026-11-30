@@ -1,4 +1,8 @@
-# Multi-stage build for a small runtime image.
+# syntax=docker/dockerfile:1
+#
+# Layers run from least to most often changed, so a change rebuilds only what
+# comes after it: system packages, the ML stack, the app's Python deps, then
+# bootstrap SQL, migrations, scripts and the app code last.
 FROM python:3.13-slim AS base
 
 WORKDIR /app
@@ -40,18 +44,31 @@ https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release && echo $VERSION_CO
 # solver in the retired YouTube-URL shorts download flow. Removed with that flow.
 # To revive it, restore the Deno install step and the yt-dlp/bgutil deps below.
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# pip's download cache lives in a BuildKit cache mount, not in the image, so a
+# rebuilt pip layer reuses the wheels it already downloaded (torch is ~200 MB).
+# The cache mount is local to the builder: CI (fresh runner) downloads again,
+# but it still reuses the layers stored in the gha cache.
 
-# Local shorts cutter ML stack (CPU-only — see docs Phase A). Install torch from
-# the CPU wheel index so the image doesn't pull ~2 GB of unused CUDA libs, then
-# the remaining ML deps. ffmpeg is already installed above.
+# Local shorts cutter ML stack (CPU-only, see docs Phase A). torch first, from
+# the CPU wheel index, so the image doesn't pull ~2 GB of unused CUDA libs. It
+# takes its pins from here rather than a file, so no COPY comes before it and
+# no requirements edit rebuilds it. Keep them equal to requirements-ml.txt: if
+# they differ, the next step reinstalls torch from PyPI, CUDA build included.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install torch==2.12.1 torchvision==0.27.1 torchaudio==2.11.0 \
+        --index-url https://download.pytorch.org/whl/cpu
+
+# The rest of the ML stack. It changes less often than the app's deps, so it
+# comes before them: a requirements.txt edit no longer reinstalls it.
 COPY requirements-ml.txt .
-RUN pip install --no-cache-dir torch==2.12.1 torchvision==0.27.1 torchaudio==2.11.0 \
-        --index-url https://download.pytorch.org/whl/cpu \
- && pip install --no-cache-dir -r requirements-ml.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements-ml.txt
 
-COPY app ./app
+COPY requirements.txt .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements.txt
+
+RUN mkdir -p /app/storage/keyframes /app/shorts_cache /app/logs
 
 # app/provision.py applies these around the empty-database restore: 000_roles.sql
 # before it (a pg_dump carries no roles, but the dump's GRANTs name anon and
@@ -76,7 +93,8 @@ COPY supabase/bootstrap ./supabase/bootstrap
 COPY supabase/migrations ./supabase/migrations
 COPY scripts ./scripts
 
-RUN mkdir -p /app/storage/keyframes /app/shorts_cache /app/logs
+# Last: the app code changes on almost every commit.
+COPY app ./app
 
 EXPOSE 8000
 
