@@ -130,8 +130,8 @@ services:
       - ./client_secret.json:/app/client_secret.json:ro
       # Host bind mounts (not named volumes) so each job's artifacts stay
       # reachable from the host. If an upload dies on a YouTube quota hit, the
-      # finished vertical master sits in ./shorts_cache/<channel>/tmp and the
-      # run's log lands in ./logs — both survive a container prune.
+      # finished clips sit in ./shorts_cache/<job> and the run's log lands in
+      # ./logs — both survive a container prune.
       - ./storage:/app/storage
       - ./shorts_cache:/app/shorts_cache
       - ./logs:/app/logs

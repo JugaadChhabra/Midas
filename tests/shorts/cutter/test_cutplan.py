@@ -17,14 +17,14 @@ def coverage_ok(stanzas, duration):
 
 def test_boundaries_land_inside_silence_windows():
     duration = 120.0
-    silence = [(55.0, 56.0), (61.0, 62.0)]
+    silence = [(38.0, 39.5), (79.0, 80.5)]
     stanzas = full_coverage_stanzas([], duration, 58.0, silence=silence,
                                     envelope=flat_envelope(duration), hop=0.05)
     coverage_ok(stanzas, duration)
     interior = [s.end for s in stanzas[:-1]]
     for cut in interior:
         assert any(ws <= cut <= we for ws, we in silence), f"cut {cut} outside silence"
-    assert all(s.boundary in {"pause", "scene-silent", "end"} for s in stanzas)
+    assert all(s.boundary in {"pause", "end"} for s in stanzas)
 
 
 def test_scene_cut_inside_silence_wins():
@@ -36,7 +36,7 @@ def test_scene_cut_inside_silence_wins():
                                     envelope=flat_envelope(duration), hop=0.05)
     assert stanzas[0].end == pytest.approx(52.0)
     assert stanzas[1].start == pytest.approx(52.0)
-    assert stanzas[0].boundary == "scene-silent"
+    assert stanzas[0].boundary == "pause-scene"
 
 
 def test_forced_cut_picks_envelope_minimum():
@@ -61,12 +61,14 @@ def test_clip_length_legality_and_full_coverage():
         assert s.end - s.start >= MIN_CLIP_SECONDS - 0.01 or s.boundary == "safety"
 
 
-def test_fallback_mode_uses_pauses_and_balanced():
-    # pause at 45.0 is within the ±10s window of the ideal balanced boundary (40.0)
-    stanzas = full_coverage_stanzas([], 120.0, 58.0, silence=None,
-                                    fallback_pauses=[45.0])
+def test_without_vocal_data_a_word_gap_is_the_pause():
+    from app.shorts.cutter.cutplan import TranscriptSegment as T
+    # words every 0.5 s except a 1 s gap at 44.5-45.5, near the ideal cut (40 s)
+    words = [T(t / 10, t / 10 + 0.4, "w") for t in range(0, 1200, 5)
+             if not 44.1 < t / 10 < 45.5]
+    stanzas = full_coverage_stanzas(words, 120.0, 58.0, silence=None)
     coverage_ok(stanzas, 120.0)
-    assert stanzas[0].end == pytest.approx(45.0)
+    assert stanzas[0].end == pytest.approx(45.0, abs=0.06)
     assert stanzas[0].boundary == "pause"
 
 
@@ -77,7 +79,7 @@ def test_prefer_visual_beats_false_ignores_scene_times():
                                        scene_times=[52.0],
                                        envelope=flat_envelope(duration), hop=0.05,
                                        prefer_visual_beats=False)
-    assert all(s.boundary != "scene-silent" for s in with_beats)
+    assert all(not s.boundary.endswith("-scene") for s in with_beats)
 
 
 def test_forced_cut_finds_minimum_at_range_end():

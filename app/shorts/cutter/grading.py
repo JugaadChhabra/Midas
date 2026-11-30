@@ -71,7 +71,7 @@ def grade_clips(
 
         if stanza.boundary == "forced":
             reasons.append("forced cut: no vocal silence in legal range")
-        elif stanza.boundary == "short-pause":
+        elif stanza.boundary.startswith("short-pause"):
             reasons.append("cut in a short vocal pause (<0.9s) — no full line break was available")
 
         if have_framing:

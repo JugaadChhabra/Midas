@@ -4,6 +4,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import threading
+from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -333,62 +334,106 @@ def write_crop_commands(points: list[CropPoint], duration: float, path: Path) ->
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def render_vertical(
-    source: Path,
-    destination: Path,
-    smart: bool,
-    job_folder: Path,
-    camera_motion: str = DEFAULT_CAMERA_MOTION,
-) -> dict:
-    ffmpeg = require_ffmpeg()
-    if not smart:
-        command = [
-            ffmpeg, "-hide_banner", "-y", "-i", str(source),
-            "-vf", "scale=-2:1920,crop=1080:1920:(iw-1080)/2:0,setsar=1",
-            "-map", "0:v:0", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-            str(destination),
-        ]
-        run_ffmpeg(command)
-        return {"mode": "Centre Crop"}
-
-    points, crop_width, crop_height, crop_y, duration, metadata = analyse_smart_crop(
-        source,
-        camera_motion,
-    )
-    commands_path = job_folder / "crop_commands.txt"
-    filter_path = job_folder / "smart_filter.txt"
-    write_crop_commands(points, duration, commands_path)
-
-    graph = (
-        f"[0:v]sendcmd=f='{ffmpeg_filter_path(commands_path)}',"
-        f"crop@smart=w={crop_width}:h={crop_height}:x={points[0].x}:y={crop_y},"
-        f"scale=1080:1920:flags=lanczos,setsar=1[v]"
-    )
-    filter_path.write_text(graph + "\n", encoding="utf-8")
-    command = [
-        ffmpeg, "-hide_banner", "-y", "-i", str(source),
-        "-filter_complex_script", str(filter_path),
-        "-map", "[v]", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-        "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart", str(destination),
-    ]
-    run_ffmpeg(command)
+def analyse_vertical(source: Path, camera_motion: str = DEFAULT_CAMERA_MOTION) -> dict:
+    """The camera path for the whole source, rendered nothing. Each clip is
+    then cut from the source in one pass (`export_clip`), so its audio is
+    encoded once and its video isn't a re-encode of a re-encode."""
+    points, crop_width, crop_height, crop_y, _duration, metadata = analyse_smart_crop(
+        source, camera_motion)
+    metadata["crop_points"] = [[p.time, p.x] for p in points]
+    metadata["crop_y"] = crop_y
     metadata["mode"] = f"Smart Follow ({normalise_camera_motion(camera_motion)})"
     return metadata
 
 
-def export_clip(master: Path, destination: Path, start: float, end: float) -> None:
+def _x_at(points: list[CropPoint], time: float) -> int:
+    """The crop x at `time`, as write_crop_commands' sendcmd ramps give it:
+    each point ramps linearly to the next until the next one takes over."""
+    if not points:
+        return 0
+    index = bisect_right([p.time for p in points], time) - 1
+    if index < 0:
+        return points[0].x
+    point = points[index]
+    if index + 1 == len(points):
+        return point.x
+    nxt = points[index + 1]
+    seg_length = max(0.05, nxt.time - point.time)
+    return int(round(point.x + (nxt.x - point.x) * (time - point.time) / seg_length))
+
+
+def clip_crop_points(points: list[CropPoint], start: float, end: float) -> list[CropPoint]:
+    """The camera path of one clip, its times shifted so the clip starts at 0."""
+    shifted = [CropPoint(0.0, _x_at(points, start), "clip")]
+    shifted += [CropPoint(round(p.time - start, 3), p.x, p.source)
+                for p in points if start < p.time < end]
+    return shifted
+
+
+# Clips peak under -1 dBFS (#166). The limiter sits at -1.5 because AAC
+# encoding overshoots it by up to ~0.4 dB (measured on Char Dost, 2026-11-27:
+# a -1.0 ceiling decoded at -0.63, a -1.5 one at -1.11 at worst).
+PEAK_LIMIT_DBFS = -1.5
+PEAK_LIMIT = 10 ** (PEAK_LIMIT_DBFS / 20)
+DEFAULT_FADE_SECONDS = 0.15
+
+
+def audio_filter(length: float, fade_in: float | None, fade_out: float | None) -> str:
+    """Fades that stay inside the pause each edge sits in, then the peak limiter."""
+    fi = min(DEFAULT_FADE_SECONDS if fade_in is None else fade_in, length / 4)
+    fo = min(DEFAULT_FADE_SECONDS if fade_out is None else fade_out, length / 4)
+    return (f"afade=t=in:st=0:d={fi:.3f},"
+            f"afade=t=out:st={max(0.0, length - fo):.3f}:d={fo:.3f},"
+            f"alimiter=limit={PEAK_LIMIT:.4f}:level=false:latency=true")
+
+
+def has_audio(source: Path) -> bool:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return True
+    result = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=index", "-of", "csv=p=0", str(source)],
+        capture_output=True, text=True, check=False)
+    return result.returncode != 0 or bool(result.stdout.strip())
+
+
+def export_clip(
+    source: Path,
+    destination: Path,
+    start: float,
+    end: float,
+    crop: dict,
+    fade_in: float | None = None,
+    fade_out: float | None = None,
+) -> None:
+    """One Short straight from the source: crop path, trim and audio in one
+    pass, the first audio track only. `crop` is analyse_vertical's metadata."""
     ffmpeg = require_ffmpeg()
     length = max(0.1, end - start)
-    fade = min(0.15, length / 4)
-    command = [ffmpeg, "-hide_banner", "-y", "-ss", f"{start:.3f}", "-i", str(master),
-               "-t", f"{length:.3f}", "-map", "0:v:0", "-map", "0:a?",
-               "-af", f"afade=t=in:st=0:d={fade:.3f},"
-                      f"afade=t=out:st={max(0.0, length - fade):.3f}:d={fade:.3f}",
-               "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-               "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-               str(destination)]
-    run_ffmpeg(command)
+    points = [CropPoint(float(t), int(x), "plan") for t, x in crop["crop_points"]]
+    crop_width, crop_height = crop["crop_size"]
+    clip_points = clip_crop_points(points, start, end)
+    commands_path = destination.with_suffix(".crop.txt")
+    filter_path = destination.with_suffix(".filter.txt")
+    write_crop_commands(clip_points, length, commands_path)
+    graph = (
+        f"[0:v]sendcmd=f='{ffmpeg_filter_path(commands_path)}',"
+        f"crop@smart=w={crop_width}:h={crop_height}:x={clip_points[0].x}:y={crop['crop_y']},"
+        f"scale=1080:1920:flags=lanczos,setsar=1[v]"
+    )
+    audio = has_audio(source)
+    if audio:
+        graph += f";[0:a:0]{audio_filter(length, fade_in, fade_out)}[a]"
+    filter_path.write_text(graph + "\n", encoding="utf-8")
+    command = [ffmpeg, "-hide_banner", "-y", "-ss", f"{start:.3f}", "-t", f"{length:.3f}",
+               "-i", str(source), "-/filter_complex", str(filter_path), "-map", "[v]"]
+    if audio:
+        command += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    command += ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                "-movflags", "+faststart", str(destination)]
+    try:
+        run_ffmpeg(command)
+    finally:
+        commands_path.unlink(missing_ok=True)
+        filter_path.unlink(missing_ok=True)

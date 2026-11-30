@@ -77,7 +77,7 @@ def resolve_folder(name: str, folders: list[str] | None = None) -> str | None:
 
 # A source folder whose name has one of these words holds animated series
 # episodes (e.g. "3D Series Hindi"), not rhymes: its videos are cut in
-# "episode" mode, front to back into 45-50 s Shorts, whatever the caller asked.
+# "episode" mode, front to back into 35-58 s Shorts, whatever the caller asked.
 EPISODE_FOLDER_WORDS = ("series",)
 
 
